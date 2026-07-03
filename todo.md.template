@@ -1,0 +1,74 @@
+# TODO List
+
+## Instructions
+
+### For AI Agents (Primary Reader)
+1. **Status**: Update the value in the `Status` field to track state.
+   - Status options: `not started`, `in progress`, `done`
+2. **Ordering**: Todos are sorted by implementation order within their group. New groups of todos should be added at the bottom as a new group/header. Within that new group, todos follow their own implementation order. Do NOT reorder existing completed todos.
+3. **Dependencies**: Before starting a todo, check its `Dependencies` field. Ensure all dependent todos are in `done` status. If not, work on those first unless they're also blocked.
+4. **Blockers**: If a todo has blockers, it cannot be worked on until blockers are resolved. Notify the user of blockers that require human intervention.
+5. **Implementation Notes**: Read these BEFORE starting work. They contain guidance on how to implement the task.
+6. **Post Implementation Notes**: Fill in AFTER completing work. Note what was done, any deviations from the plan, and anything relevant for follow-up.
+7. **Editing**: Keep field names, formatting, and order consistent across all todos. Do not rename fields or change the table structure. Use horizontal rules between groups.
+
+### For Humans
+- Each todo block contains all information about a task: what it is, why it matters, how to implement it, and any blocking issues.
+- The `Priority` field indicates urgency: `high`, `medium`, `low`.
+- `Dependencies` lists other todo IDs that must be completed before this one can start.
+- `Blocks` lists todo IDs that depend on this one being completed first.
+- `Blockers` lists external issues preventing progress (e.g., waiting on third-party, API key needed).
+
+---
+
+## Field Reference
+
+| Field | Purpose | Options / Format |
+| --- | --- | --- |
+| **ID** | Unique identifier for cross-referencing | `TODO-NNN` (auto-increment across the file) |
+| **Name** | Short human-readable title | Free text, one line |
+| **Status** | Current state of the task | `not started`, `in progress`, `done` |
+| **Priority** | Urgency level | `high`, `medium`, `low` |
+| **Dependencies** | This todo depends on these completing first | Comma-separated IDs, or `none` |
+| **Blocks** | These todos depend on this one completing | Comma-separated IDs, or `none` |
+| **Blockers** | External issues preventing progress | Free text description, or `none` |
+| **Description** | What to do and why | Free text |
+| **Implementation Notes** | How to do it | Free text, step by step |
+| **Post Implementation Notes** | What was done after completion | Free text |
+
+---
+
+## Todos
+
+<!-- ============================================ -->
+<!-- ADD YOUR TODOS BELOW IN GROUPS.              -->
+<!-- EACH GROUP GETS A ### HEADER.                -->
+<!-- WITHIN A GROUP, TODOS ARE IN IMPLEMENTATION  -->
+<!-- ORDER. NEW GROUPS GO AT THE BOTTOM, NOT      -->
+<!-- INTERSPERSED WITH EXISTING ONES.             -->
+<!-- ============================================ -->
+
+<!-- Example entry (replace with your actual todos):
+
+### Group 1: [Group Name]
+
+#### TODO-001
+| Field | Value |
+| --- | --- |
+| **Name** | Task name goes here |
+| **ID** | TODO-001 |
+| **Status** | not started |
+| **Priority** | medium |
+| **Dependencies** | none |
+| **Blocks** | none |
+| **Blockers** | none |
+
+**Description:**
+What needs to be done and why. Clear, concise statement of the task.
+
+**Implementation Notes:**
+Step-by-step guidance on how to implement this task. File paths, approach, constraints, anything that helps execution.
+
+**Post Implementation Notes:**
+To be filled after completion. What was actually done, deviations, notes for followup.
+-->
