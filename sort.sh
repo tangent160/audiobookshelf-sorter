@@ -114,6 +114,7 @@ sanitize_filename() {
   fi
 
   local input="$1"
+  local ctrl_pattern=$'[\x01-\x1f\x7f]'
   len=${#input}
   i=0
 
@@ -176,7 +177,7 @@ sanitize_filename() {
         ;;
       *)
         # Check for control characters (including \r, null bytes, etc.)
-        if [[ "$char" =~ $'\x01'-'\x1f'||$'\x7f' ]]; then
+        if [[ "$char" =~ $ctrl_pattern ]]; then
           SANITIZED_RESULT+="_"
         else
           SANITIZED_RESULT+="$char"
@@ -200,7 +201,7 @@ _extract_tag() {
   for key in "${keys[@]}"; do
     local val=""
     if command -v jq &>/dev/null; then
-      val=$(echo "$json_str" | jq -r ".format_tags.\"$key\" // empty" 2>/dev/null) || true
+      val=$(echo "$json_str" | jq -r ".format.tags.\"$key\" // empty" 2>/dev/null) || true
     else
       val=$(echo "$json_str" | sed -n "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\"\(.*\)\"[[:space:]]*,\{0,1\}[[:space:]]*/\1/p" | head -1) || true
     fi
@@ -235,13 +236,13 @@ extract_metadata() {
   local json_output
   json_output=$(timeout "$FPPROBE_TIMEOUT" ffprobe -v quiet -show_entries format_tags -of json "$file" 2>&1) || return 1
 
-  if ! echo "$json_output" | grep -q '"format_tags"'; then
+  if ! echo "$json_output" | grep -q '"tags"'; then
     return 1
   fi
 
-  META_AUTHOR=$(_extract_tag "$json_output" "artist" "Artist" "ARTIST" "author" "Author" "AUTHOR" "album_artist" "Album_Artist" "ALBUMARTIST" "aART")
-  META_SERIES=$(_extract_tag "$json_output" "grouping" "Grouping" "GROUPING" "album" "Album" "ALBUM" "show" "Show" "title_sort")
-  META_TITLE=$(_extract_tag "$json_output" "title" "Title" "TITLE" "track_title" "content_description")
+  META_AUTHOR=$(_extract_tag "$json_output" "artist" "Artist" "ARTIST")
+  META_SERIES=$(_extract_tag "$json_output" "series" "Series" "SERIES")
+  META_TITLE=$(_extract_tag "$json_output" "title" "Title" "TITLE")
 
   return 0
 }
@@ -282,7 +283,7 @@ extract_audio_info() {
   local json_output
   json_output=$(timeout "$FPPROBE_TIMEOUT" ffprobe -v quiet -show_entries format_tags -of json "$file" 2>/dev/null) || true
 
-  if echo "$json_output" | grep -q '"format_tags"'; then
+  if echo "$json_output" | grep -q '"tags"'; then
     META_DISC_NUMBER=$(_extract_tag "$json_output" "disc_number" "Disc_Number" "DISC_NUMBER" "disc")
     META_TRACK_TOTAL=$(_extract_tag "$json_output" "track_total" "Track_Total" "TRACKTOTAL" "totaltracks")
   fi
@@ -305,13 +306,22 @@ build_target_path() {
   local sanitized_series=""
   local sanitized_title=""
 
-  sanitize_filename "$META_AUTHOR"
+  local trimmed_author="${META_AUTHOR#"${META_AUTHOR%%[![:space:]]*}"}"
+  trimmed_author="${trimmed_author%"${trimmed_author##*[![:space:]]}"}"
+
+  local trimmed_series="${META_SERIES#"${META_SERIES%%[![:space:]]*}"}"
+  trimmed_series="${trimmed_series%"${trimmed_series##*[![:space:]]}"}"
+
+  local trimmed_title="${META_TITLE#"${META_TITLE%%[![:space:]]*}"}"
+  trimmed_title="${trimmed_title%"${trimmed_title##*[![:space:]]}"}"
+
+  sanitize_filename "$trimmed_author"
   sanitized_author="$SANITIZED_RESULT"
 
-  sanitize_filename "$META_SERIES"
+  sanitize_filename "$trimmed_series"
   sanitized_series="$SANITIZED_RESULT"
 
-  sanitize_filename "$META_TITLE"
+  sanitize_filename "$trimmed_title"
   sanitized_title="$SANITIZED_RESULT"
 
   TARGET_DIR="$OUTPUT_DIR/$sanitized_author/$sanitized_series/$sanitized_title/"
@@ -378,20 +388,20 @@ echo ""
 update_progress() {
   local current="$1"
   local total="$2"
-  if [[ "$DRY_RUN" == "true" ]]; then
-    return 0
-  fi
-  local pct=$(( current * 100 / total ))
-  local filled=$(( current * 30 / total ))
-  local empty=$(( 30 - filled ))
-  local bar=""
-  for (( i = 0; i < filled; i++ )); do bar+="#"; done
-  for (( i = 0; i < empty; i++ )); do bar+="."; done
-  if (( pct >= 100 )); then
-    printf "\r[%s] %3d%% (%d/%d files)\n" "$bar" "$pct" "$current" "$total"
-  else
-    printf "\r[%s] %3d%% (%d/%d files)" "$bar" "$pct" "$current" "$total"
-  fi
+  local show_progress=true
+    local pct=$(( current * 100 / total ))
+    local filled=$(( current * 30 / total ))
+    local empty=$(( 30 - filled ))
+    local bar=""
+    for (( i = 0; i < filled; i++ )); do bar+="#"; done
+    for (( i = 0; i < empty; i++ )); do bar+="."; done
+    if [[ "$show_progress" == "true" ]]; then
+      if (( pct >= 100 )); then
+        printf "\r[%s] %3d%% (%d/%d files)\n" "$bar" "$pct" "$current" "$total"
+      else
+        printf "\r[%s] %3d%% (%d/%d files)" "$bar" "$pct" "$current" "$total"
+      fi
+    fi
 }
 
 copy_with_progress() {
@@ -400,56 +410,10 @@ copy_with_progress() {
   local explicit_dest="${3:-}"
 
   if [[ -n "$explicit_dest" ]]; then
-    local dest_file="$explicit_dest"
+    cp "$src" "$explicit_dest"
   else
-    local dest_file="$dest/$(basename "$src")"
+    cp "$src" "$dest/"
   fi
-
-  local src_size
-  src_size=$(stat -c%s "$src")
-
-  if (( src_size < FILE_PROGRESS_THRESHOLD )); then
-    cp --remove-destination "$src" "$dest_file"
-    return $?
-  fi
-
-  printf "\n"
-
-  local fname
-  fname="$(basename "$src")"
-  local tmp_dest="${dest_file}.sort_tmp_$$"
-
-  cp "$src" "$tmp_dest" &
-  local cpid=$!
-
-  while kill -0 "$cpid" 2>/dev/null; do
-    if [[ -f "$tmp_dest" ]]; then
-      local cur_size
-      cur_size=$(stat -c%s "$tmp_dest" 2>/dev/null || echo 0)
-      if (( src_size > 0 )); then
-        local cpct=$((cur_size * 100 / src_size))
-        local cfilled=$((cpct * 20 / 100))
-        local cempty=$((20 - cfilled))
-        local cbar=""
-        for ((ci=0; ci<cfilled; ci++)); do cbar+="#"; done
-        for ((ci=0; ci<cempty; ci++)); do cbar+="."; done
-        printf "\r(copying %s) [%s] %3d%%" "$fname" "$cbar" "$cpct"
-      fi
-    fi
-    sleep 0.1
-  done
-
-  wait "$cpid" || {
-    rm -f "$tmp_dest"
-    printf "\n"
-    return 1
-  }
-
-  if [[ -f "$tmp_dest" ]]; then
-    mv --remove-destination "$tmp_dest" "$dest_file"
-  fi
-
-  printf "\r                                \r"
 }
 
 # ---------------------------------------------------------------------------
