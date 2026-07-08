@@ -5,12 +5,12 @@ A bash script that recursively scans an input directory for audio files, sorts t
 ## Features
 
 - Recursive discovery of supported audio file formats
-- Metadata extraction via `ffprobe` (author, series, book title)
-- Cross-platform filename sanitization (Windows + Linux safe)
+- Metadata extraction via `ffprobe` (author, series, book title); multi-value or `Last, First` tags are kept intact rather than mangled
+- Cross-platform filename sanitization (Windows + Linux safe), including NTFS hardening: trailing dots/spaces are stripped and reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9) are defused
 - Size-based routing: files < 100 MB go to `unsorted/`, larger files are sorted by metadata
 - Conflict detection with interactive resolution
 - Dry-run mode generating a report instead of copying files
-- Progress bars for overall and per-file copy operations
+- Overall progress bar across all discovered files
 
 ## Prerequisites
 
@@ -19,6 +19,8 @@ A bash script that recursively scans an input directory for audio files, sorts t
   - Debian/Ubuntu: `sudo apt install ffmpeg`
   - macOS: `brew install ffmpeg`
   - Arch: `sudo pacman -S ffmpeg`
+
+Optional: `jq` or `python3` are used for more robust metadata (JSON) parsing if available; the script falls back to `sed`/`grep` otherwise.
 
 ## Usage
 

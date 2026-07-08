@@ -100,12 +100,11 @@ fi
 # ---------------------------------------------------------------------------
 
 # Timeout for each ffprobe invocation (seconds). Prevents hanging on corrupted files.
-FPPROBE_TIMEOUT=30
+FFPROBE_TIMEOUT=30
 
-# Character-replacement pass — implements the Hifi_NTFS preset from
-# ReplacementCharacters.cs.  Routes each special character to a safe Unicode
-# substitute so that filenames remain readable on NTFS while avoiding
-# path-separator and reserved-character issues.
+# Character-replacement pass — implements the HiFi_NTFS preset. Routes each
+# special character to a safe Unicode substitute so that filenames remain
+# readable on NTFS while avoiding path-separator and reserved-character issues.
 sanitize_filename() {
   SANITIZED_RESULT=""
 
@@ -123,10 +122,10 @@ sanitize_filename() {
 
     case "$char" in
       '/')
-        SANITIZED_RESULT+=$'\xe2\x81\x85'   # U+2044 FRACTION SLASH
+        SANITIZED_RESULT+=$'\xe2\x88\x95'   # U+2215 DIVISION SLASH
         ;;
-      '\\')
-        # Remove backslash entirely
+      '\')
+        # Remove backslash entirely (HiFi_NTFS FilenameBackSlash -> "")
         ;;
       '"')
         prev_char=""
@@ -147,33 +146,34 @@ sanitize_filename() {
           [[ "$next_char" =~ [a-zA-Z0-9] ]] && is_next_alnum=true
         fi
 
-        # Open quote: at beginning (no prev) or prev is non-alnum, and next is alnum
-        if { [[ -z "$prev_char" ]] || ! $is_prev_alnum; } && $is_next_alnum; then
+        # Quote open/close/other selection based on surrounding characters:
+        # Open quote:  at beginning (no prev), OR (prev is non-alnum AND next is alnum)
+        if [[ -z "$prev_char" ]] || { ! $is_prev_alnum && $is_next_alnum; }; then
           SANITIZED_RESULT+=$'\xe2\x80\x9c'   # U+201C LEFT DOUBLE QUOTATION MARK
-        # Close quote: at end (no next) or next is non-alnum, and prev is alnum
-        elif { [[ -z "$next_char" ]] || ! $is_next_alnum; } && $is_prev_alnum; then
+        # Close quote: at end (no next), OR (next is non-alnum AND prev is alnum)
+        elif [[ -z "$next_char" ]] || { ! $is_next_alnum && $is_prev_alnum; }; then
           SANITIZED_RESULT+=$'\xe2\x80\x9d'   # U+201D RIGHT DOUBLE QUOTATION MARK
         else
-          SANITIZED_RESULT+=$'\xef\xbd\x82'  # U+FF02 FULLWIDTH QUOTE
+          SANITIZED_RESULT+=$'\xef\xbc\x82'  # U+FF02 FULLWIDTH QUOTATION MARK
         fi
         ;;
       '<')
-        SANITIZED_RESULT+=$'\xef\xbd\x9c'   # U+FF1C FULLWIDTH LESS THAN
+        SANITIZED_RESULT+=$'\xef\xbc\x9c'   # U+FF1C FULLWIDTH LESS THAN
         ;;
       '>')
-        SANITIZED_RESULT+=$'\xef\xbd\x9e'   # U+FF1E FULLWIDTH GREATER THAN
+        SANITIZED_RESULT+=$'\xef\xbc\x9e'   # U+FF1E FULLWIDTH GREATER THAN
         ;;
       ':')
         SANITIZED_RESULT+="_"
         ;;
       '*')
-        SANITIZED_RESULT+=$'\xe2\x9c\xb1'   # U+2731 STAR OF DAVID
+        SANITIZED_RESULT+=$'\xe2\x9c\xb1'   # U+2731 HEAVY ASTERISK
         ;;
       '?')
-        SANITIZED_RESULT+=$'\xef\xbd\x9f'   # U+FF1F FULLWIDTH QUESTION MARK
+        SANITIZED_RESULT+=$'\xef\xbc\x9f'   # U+FF1F FULLWIDTH QUESTION MARK
         ;;
       '|')
-        SANITIZED_RESULT+=$'\xe2\x8f\x90'   # U+23D0 POSITION INDICATOR
+        SANITIZED_RESULT+=$'\xe2\x8f\x90'   # U+23D0 VERTICAL LINE EXTENSION
         ;;
       *)
         # Check for control characters (including \r, null bytes, etc.)
@@ -189,9 +189,41 @@ sanitize_filename() {
   done
 }
 
+# Harden a single path component for NTFS/Windows. Windows silently strips
+# trailing dots and spaces from names and forbids reserved device names
+# (CON, PRN, AUX, NUL, COM1-9, LPT1-9), any of which would cause path
+# mismatches or unusable folders on an NTFS share. Operates on an already
+# char-sanitized component; result is returned in HARDENED_RESULT.
+harden_ntfs_component() {
+  local name="$1"
+
+  # Strip all trailing spaces and dots.
+  while [[ "$name" == *[.\ ] ]]; do
+    name="${name%[.\ ]}"
+  done
+
+  # Guard reserved device names (case-insensitive), matched on the base name
+  # before any extension. Append an underscore to defuse the reservation.
+  local base="${name%%.*}"
+  case "${base^^}" in
+    CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])
+      name="${name}_"
+      ;;
+  esac
+
+  # Never emit an empty component.
+  if [[ -z "$name" ]]; then
+    name="_"
+  fi
+
+  HARDENED_RESULT="$name"
+}
+
 # Extract a metadata tag from ffprobe JSON output, trying multiple key names.
-# Returns the first non-empty value found (comma-joined values are split and
-# re-joined with "___" separator).
+# Returns the first non-empty value found, whitespace-trimmed and used as-is.
+# The value is intentionally NOT split on commas: these values form single path
+# components, so a multi-author "Author A, Author B" or a "Last, First" name
+# stays intact rather than being mangled into an "Author A___Author B" folder.
 _extract_tag() {
   local json_str="$1"
   shift
@@ -202,23 +234,45 @@ _extract_tag() {
     local val=""
     if command -v jq &>/dev/null; then
       val=$(echo "$json_str" | jq -r ".format.tags.\"$key\" // empty" 2>/dev/null) || true
+    elif command -v python3 &>/dev/null; then
+      # Proper JSON parse: handles escaped quotes, unicode escapes, and
+      # values that would confuse a line-based regex.
+      val=$(printf '%s' "$json_str" | python3 -c '
+import sys, json
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+tags = (data.get("format") or {}).get("tags") or {}
+val = tags.get(sys.argv[1])
+if val is not None:
+    sys.stdout.write(str(val))
+' "$key" 2>/dev/null) || true
     else
-      val=$(echo "$json_str" | sed -n "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\"\(.*\)\"[[:space:]]*,\{0,1\}[[:space:]]*/\1/p" | head -1) || true
+      # Last-resort sed fallback. ffprobe with `-of json` pretty-prints one
+      # tag per line as:  "key": "value",  (value may contain escaped quotes).
+      # Prefilter to lines that literally contain the key, then anchor the
+      # match at end-of-line so a greedy capture stops at the real closing
+      # quote, and finally unescape common JSON escape sequences.
+      val=$(printf '%s\n' "$json_str" \
+        | grep -F "\"${key}\"" \
+        | sed -n "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\"\(.*\)\"[[:space:]]*,\{0,1\}[[:space:]]*\$/\1/p" \
+        | head -1) || true
+      if [[ -n "$val" ]]; then
+        val=${val//\\\"/\"}   # \"  -> "
+        val=${val//\\\//\/}   # \/  -> /
+        val=${val//\\\\/\\}   # \\  -> \
+      fi
     fi
 
     if [[ -n "$val" ]]; then
-      IFS=',' read -ra parts <<< "$val"
-      for part in "${parts[@]}"; do
-        local trimmed="${part#"${part%%[![:space:]]*}"}"
-        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-        if [[ -n "$trimmed" ]]; then
-          if [[ -n "$result" ]]; then
-            result+="___$trimmed"
-          else
-            result="$trimmed"
-          fi
-        fi
-      done
+      # Trim surrounding whitespace and return the first key that yields a value.
+      local trimmed="${val#"${val%%[![:space:]]*}"}"
+      trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+      if [[ -n "$trimmed" ]]; then
+        result="$trimmed"
+        break
+      fi
     fi
   done
 
@@ -234,7 +288,7 @@ extract_metadata() {
   META_TITLE=""
 
   local json_output
-  json_output=$(timeout "$FPPROBE_TIMEOUT" ffprobe -v quiet -show_entries format_tags -of json "$file" 2>&1) || return 1
+  json_output=$(timeout "$FFPROBE_TIMEOUT" ffprobe -v quiet -show_entries format_tags -of json "$file" 2>&1) || return 1
 
   if ! echo "$json_output" | grep -q '"tags"'; then
     return 1
@@ -247,18 +301,15 @@ extract_metadata() {
   return 0
 }
 
-# Extract duration, audio-stream presence, disc number, and track count.
-# Populates global variables META_DURATION, META_HAS_AUDIO_STREAM,
-# META_DISC_NUMBER, META_TRACK_TOTAL.
+# Extract duration and audio-stream presence.
+# Populates global variables META_DURATION, META_HAS_AUDIO_STREAM.
 extract_audio_info() {
   local file="$1"
   META_DURATION=""
   META_HAS_AUDIO_STREAM="false"
-  META_DISC_NUMBER=""
-  META_TRACK_TOTAL=""
 
   local duration_output
-  duration_output=$(timeout "$FPPROBE_TIMEOUT" ffprobe -v quiet -show_entries format=duration -of csv=p=0 "$file" 2>&1) || return 1
+  duration_output=$(timeout "$FFPROBE_TIMEOUT" ffprobe -v quiet -show_entries format=duration -of csv=p=0 "$file" 2>&1) || return 1
   META_DURATION="$duration_output"
 
   if [[ -z "$META_DURATION" ]] || ! [[ "$META_DURATION" =~ ^[0-9] ]]; then
@@ -266,7 +317,7 @@ extract_audio_info() {
   fi
 
   local stream_output
-  stream_output=$(timeout "$FPPROBE_TIMEOUT" ffprobe -v quiet -show_entries stream=codec_type -of json "$file" 2>&1) || return 1
+  stream_output=$(timeout "$FFPROBE_TIMEOUT" ffprobe -v quiet -show_entries stream=codec_type -of json "$file" 2>&1) || return 1
 
   if command -v jq &>/dev/null; then
     local has_audio
@@ -278,14 +329,6 @@ extract_audio_info() {
     if echo "$stream_output" | grep -q '"codec_type"[[:space:]]*:[[:space:]]*"audio"'; then
       META_HAS_AUDIO_STREAM="true"
     fi
-  fi
-
-  local json_output
-  json_output=$(timeout "$FPPROBE_TIMEOUT" ffprobe -v quiet -show_entries format_tags -of json "$file" 2>/dev/null) || true
-
-  if echo "$json_output" | grep -q '"tags"'; then
-    META_DISC_NUMBER=$(_extract_tag "$json_output" "disc_number" "Disc_Number" "DISC_NUMBER" "disc")
-    META_TRACK_TOTAL=$(_extract_tag "$json_output" "track_total" "Track_Total" "TRACKTOTAL" "totaltracks")
   fi
 
   return 0
@@ -316,15 +359,18 @@ build_target_path() {
   trimmed_title="${trimmed_title%"${trimmed_title##*[![:space:]]}"}"
 
   sanitize_filename "$trimmed_author"
-  sanitized_author="$SANITIZED_RESULT"
+  harden_ntfs_component "$SANITIZED_RESULT"
+  sanitized_author="$HARDENED_RESULT"
 
   sanitize_filename "$trimmed_series"
-  sanitized_series="$SANITIZED_RESULT"
+  harden_ntfs_component "$SANITIZED_RESULT"
+  sanitized_series="$HARDENED_RESULT"
 
   sanitize_filename "$trimmed_title"
-  sanitized_title="$SANITIZED_RESULT"
+  harden_ntfs_component "$SANITIZED_RESULT"
+  sanitized_title="$HARDENED_RESULT"
 
-  TARGET_DIR="$OUTPUT_DIR/$sanitized_author/$sanitized_series/$sanitized_title/"
+  TARGET_DIR="$OUTPUT_DIR/$sanitized_author/$sanitized_series/$sanitized_title"
   if [[ "$DRY_RUN" != "true" ]]; then
     mkdir -p "$TARGET_DIR"
   fi
@@ -385,26 +431,27 @@ echo ""
 # Progress UI helpers
 # ---------------------------------------------------------------------------
 
+# Render the overall file-count progress bar (redrawn in place, newline at 100%).
 update_progress() {
   local current="$1"
   local total="$2"
-  local show_progress=true
-    local pct=$(( current * 100 / total ))
-    local filled=$(( current * 30 / total ))
-    local empty=$(( 30 - filled ))
-    local bar=""
-    for (( i = 0; i < filled; i++ )); do bar+="#"; done
-    for (( i = 0; i < empty; i++ )); do bar+="."; done
-    if [[ "$show_progress" == "true" ]]; then
-      if (( pct >= 100 )); then
-        printf "\r[%s] %3d%% (%d/%d files)\n" "$bar" "$pct" "$current" "$total"
-      else
-        printf "\r[%s] %3d%% (%d/%d files)" "$bar" "$pct" "$current" "$total"
-      fi
-    fi
+  local pct=$(( current * 100 / total ))
+  local filled=$(( current * 30 / total ))
+  local empty=$(( 30 - filled ))
+  local bar=""
+  for (( i = 0; i < filled; i++ )); do bar+="#"; done
+  for (( i = 0; i < empty; i++ )); do bar+="."; done
+  if (( pct >= 100 )); then
+    printf "\r[%s] %3d%% (%d/%d files)\n" "$bar" "$pct" "$current" "$total"
+  else
+    printf "\r[%s] %3d%% (%d/%d files)" "$bar" "$pct" "$current" "$total"
+  fi
 }
 
-copy_with_progress() {
+# Copy a single file. Either to an explicit destination path (3rd arg) or into
+# a destination directory (2nd arg). Named for historical reasons — there is no
+# per-file progress bar; overall progress is shown by update_progress().
+copy_file() {
   local src="$1"
   local dest="$2"
   local explicit_dest="${3:-}"
@@ -420,10 +467,9 @@ copy_with_progress() {
 # Constants and runtime state initialization
 # ---------------------------------------------------------------------------
 
-# File size threshold (10 MB): files below this are copied without per-file progress bar.
-FILE_PROGRESS_THRESHOLD=10485760
-# Size threshold (100 MB): files below skip metadata extraction and go to "unsorted".
-THRESHOLD=104857600
+# Size threshold (default 100 MB): files below skip metadata extraction and go
+# to "unsorted". Overridable via SORT_SIZE_THRESHOLD (bytes), mainly for tests.
+THRESHOLD="${SORT_SIZE_THRESHOLD:-104857600}"
 UNSORTED_COUNT=0
 LARGE_FILES=()
 PROCESSED_COUNT=0
@@ -448,7 +494,7 @@ for file in "${AUDIO_FILES[@]}"; do
   FILE_SIZE=$(stat -c%s "$file")
 
   if (( FILE_SIZE < THRESHOLD )); then
-    REL_PATH="${file#$INPUT_DIR/}"
+    REL_PATH="${file#"$INPUT_DIR"/}"
     REL_DIR="$(dirname "$REL_PATH")"
     TARGET_DIR="$OUTPUT_DIR/unsorted/$REL_DIR"
     if [[ "$DRY_RUN" != "true" ]]; then
@@ -456,7 +502,7 @@ for file in "${AUDIO_FILES[@]}"; do
     fi
     if check_conflict "$file" "$TARGET_DIR/$(basename "$file")"; then
       if [[ "$DRY_RUN" != "true" ]]; then
-        copy_with_progress "$file" "$TARGET_DIR"
+        copy_file "$file" "$TARGET_DIR"
       else
         echo "unsorted/$REL_PATH" >> "$SORTED_LIST"
       fi
@@ -483,12 +529,12 @@ if [[ ${#LARGE_FILES[@]} -eq 0 ]]; then
 else
   for file in "${LARGE_FILES[@]}"; do
     extract_metadata "$file" || {
-    REL_PATH="${file#$INPUT_DIR/}"
+    REL_PATH="${file#"$INPUT_DIR"/}"
     echo "$REL_PATH -> unsupported/$REL_PATH" >> "$UNSUPPORTED_LIST"
     if [[ "$DRY_RUN" != "true" ]]; then
       UNSUPP_DIR="$OUTPUT_DIR/unsupported/$(dirname "$REL_PATH")"
       mkdir -p "$UNSUPP_DIR"
-      copy_with_progress "$file" "$UNSUPP_DIR"
+      copy_file "$file" "$UNSUPP_DIR"
     fi
     (( UNSUPPORTED_COUNT++ )) || true
     (( PROCESSED_COUNT++ )) || true
@@ -497,12 +543,12 @@ else
   }
 
   extract_audio_info "$file" || {
-    REL_PATH="${file#$INPUT_DIR/}"
+    REL_PATH="${file#"$INPUT_DIR"/}"
     echo "$REL_PATH -> unsupported/$REL_PATH" >> "$UNSUPPORTED_LIST"
     if [[ "$DRY_RUN" != "true" ]]; then
       UNSUPP_DIR="$OUTPUT_DIR/unsupported/$(dirname "$REL_PATH")"
       mkdir -p "$UNSUPP_DIR"
-      copy_with_progress "$file" "$UNSUPP_DIR"
+      copy_file "$file" "$UNSUPP_DIR"
     fi
     (( UNSUPPORTED_COUNT++ )) || true
     (( PROCESSED_COUNT++ )) || true
@@ -511,12 +557,12 @@ else
   }
 
   if [[ "$META_HAS_AUDIO_STREAM" != "true" ]]; then
-    REL_PATH="${file#$INPUT_DIR/}"
+    REL_PATH="${file#"$INPUT_DIR"/}"
     echo "$REL_PATH -> unsupported/$REL_PATH" >> "$UNSUPPORTED_LIST"
     if [[ "$DRY_RUN" != "true" ]]; then
       UNSUPP_DIR="$OUTPUT_DIR/unsupported/$(dirname "$REL_PATH")"
       mkdir -p "$UNSUPP_DIR"
-      copy_with_progress "$file" "$UNSUPP_DIR"
+      copy_file "$file" "$UNSUPP_DIR"
     fi
     (( UNSUPPORTED_COUNT++ )) || true
     (( PROCESSED_COUNT++ )) || true
@@ -525,12 +571,12 @@ else
   fi
 
   if ! build_target_path "$file"; then
-    REL_PATH="${file#$INPUT_DIR/}"
+    REL_PATH="${file#"$INPUT_DIR"/}"
     echo "$REL_PATH -> unsupported/$REL_PATH" >> "$UNSUPPORTED_LIST"
     if [[ "$DRY_RUN" != "true" ]]; then
       UNSUPP_DIR="$OUTPUT_DIR/unsupported/$(dirname "$REL_PATH")"
       mkdir -p "$UNSUPP_DIR"
-      copy_with_progress "$file" "$UNSUPP_DIR"
+      copy_file "$file" "$UNSUPP_DIR"
     fi
     (( UNSUPPORTED_COUNT++ )) || true
     (( PROCESSED_COUNT++ )) || true
@@ -540,9 +586,9 @@ else
 
   if check_conflict "$file" "$TARGET_FILE"; then
     if [[ "$DRY_RUN" != "true" ]]; then
-      copy_with_progress "$file" "$(dirname "$TARGET_FILE")" "$TARGET_FILE"
+      copy_file "$file" "$(dirname "$TARGET_FILE")" "$TARGET_FILE"
     else
-      echo "${TARGET_FILE#$OUTPUT_DIR/}" >> "$SORTED_LIST"
+      echo "${TARGET_FILE#"$OUTPUT_DIR"/}" >> "$SORTED_LIST"
     fi
     (( METADATA_OK_COUNT++ )) || true
   else
@@ -557,8 +603,8 @@ if [[ "$DRY_RUN" != "true" ]] && [[ -s "$CONFLICT_FILE" ]]; then
   echo ""
   echo "=== Conflict Resolution ==="
   while IFS=$'\t' read -r ca cb ct; do
-    ra="${ca#$INPUT_DIR/}"
-    rb="${cb#$INPUT_DIR/}"
+    ra="${ca#"$INPUT_DIR"/}"
+    rb="${cb#"$INPUT_DIR"/}"
     rc="${ct#"$OUTPUT_DIR"/}"
 
     echo ""
@@ -576,7 +622,7 @@ if [[ "$DRY_RUN" != "true" ]] && [[ -s "$CONFLICT_FILE" ]]; then
           ;;
         B|b)
           rm -f "$ct"
-          copy_with_progress "$cb" "$(dirname "$ct")" "$ct"
+          copy_file "$cb" "$(dirname "$ct")" "$ct"
           TARGET_MAP["$ct"]="$cb"
           if [[ "$ct" == "$OUTPUT_DIR/unsorted/"* ]]; then
             (( UNSORTED_COUNT++ )) || true
@@ -591,12 +637,12 @@ if [[ "$DRY_RUN" != "true" ]] && [[ -s "$CONFLICT_FILE" ]]; then
           if [[ -f "$ct" ]]; then
             rm -f "$ct"
           fi
-          copy_with_progress "$ca" "$local_unsupp_a"
+          copy_file "$ca" "$local_unsupp_a"
 
-          rel_b="${cb#$INPUT_DIR/}"
+          rel_b="${cb#"$INPUT_DIR"/}"
           local_unsupp_b="$OUTPUT_DIR/unsupported/$(dirname "$rel_b")"
           mkdir -p "$local_unsupp_b"
-          copy_with_progress "$cb" "$local_unsupp_b"
+          copy_file "$cb" "$local_unsupp_b"
           unset "TARGET_MAP[$ct]"
           (( UNSUPPORTED_COUNT+=2 )) || true
           break
@@ -635,8 +681,8 @@ if [[ "$DRY_RUN" == "true" ]]; then
     echo "=== Conflicts ==="
     if [[ -s "$CONFLICT_FILE" ]]; then
       while IFS=$'\t' read -r ca cb ct; do
-        ra="${ca#$INPUT_DIR/}"
-        rb="${cb#$INPUT_DIR/}"
+        ra="${ca#"$INPUT_DIR"/}"
+        rb="${cb#"$INPUT_DIR"/}"
         rc="${ct#"$OUTPUT_DIR"/}"
         echo "$ra and $rb -> $rc"
       done < "$CONFLICT_FILE" | sort
