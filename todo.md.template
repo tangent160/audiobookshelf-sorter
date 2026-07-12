@@ -22,8 +22,7 @@ Local working notes for this project. This file is intended to be
   Independent issues are ordered by priority within their own group. Completed
   issues are removed once their changes are folded into the docs (CLAUDE.md /
   README.md), so this file tracks only outstanding work.
-- Issue numbers are permanent IDs, assigned once and never reused or
-  renumbered — reordering a section in the file does not change its number.
+- Issue numbers are permanent IDs until the todo is marked as done.
 
 ## Status legend
 
